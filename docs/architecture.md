@@ -344,7 +344,9 @@ pantry(id, item, category, level, amount, how_checked, last_checked, floor,
 
 cook_log(id, recipe_id, week_id, started_at, ended_at, step_times, elapsed_min,
          notes, created_at)
-  -- 1 row. step_times is JSON [{step, seconds}] — per-step actuals.
+  -- step_times is JSON [{step, seconds}] — per-step actuals.
+  -- ⚠️ Rows before 8 Dec 2026 UNDER-READ: a step's timer paused whenever Karl left
+  --   that step, so overlapping work was not counted. Treat their step times as low.
 
 ingredients(key, name, category, pack_key, pantry_id, aliases, in_bundle, updated_at)
   -- ⭐ THE JOIN, live since 7 Sep 2026. 139 rows: 119 reviewed and signed off by
@@ -670,6 +672,8 @@ reason. A library that only works on a good connection is not a library.
 
 | item | state |
 |---|---|
+| **Cook-card amounts with no share written** | 50 brackets across the library say "no amount on card" (8 Dec 2026). The list is in [`cook-card-amount-flags.md`](cook-card-amount-flags.md), for a data pass that writes the share into the card's `amts`. Never edit `method`. |
+| **`cook_log` step times before 8 Dec 2026** | Low: timers paused when Karl left a step. Fixed in the app 8 Dec; old rows are not corrected. |
 | **`times_cooked`** | ⚠️ Open Notion task says it is not maintained. The 5 cooked rows *do* carry counts (2,2,2,1,1) — the original handover's claim that they are "0 or null across the board" is **wrong**. Stage D is what would make it self-maintaining. |
 | **6 recipes have no cost/portion** | Never written in the source headline. They sort last in any price-first query. |
 | **2 recipes are split-portion** | *Sesame-peanut noodles (CHICKEN)* and *Weeknight beef ragù* state Karl/Maria splits, not per-portion figures. `kcal`/`portions` are NULL rather than guessed. Needs a representation decision. |

@@ -335,6 +335,49 @@ escapes (`\~880` → `~880`). Escapes HTML **before** introducing any tag.
 what to get out, what to get ready, prep, then steps with per-step timers.
 `saveCook()` → `POST /api/cook` → `cook_log`, and reports elapsed vs estimated.
 
+#### ⭐ Per-step amounts (8 Dec 2026)
+
+Karl measures at the step, from the pot beside him, so every ingredient mention in a step
+or prep line shows that step's amount in brackets: *"the cumin (2 tsp)"*. The amounts are
+**data on the card**, never computed from the text, because steps say "all the spices",
+"a third of the mince" and "the other half":
+
+```jsonc
+"steps": [{ "text": "…", "min": 1, "max": 1,
+            "amts": [{ "at": "all the spices", "q": "3 tsp cumin, 3 tsp smoked paprika, …" },
+                     { "at": "oregano", "q": "1½ tsp" }] }],
+"prepAmts": { "1": [{ "at": "cumin", "q": "3 tsp" }] }      // keyed by prep index
+```
+
+`at` is the exact words in the text, `q` the amount for that step (no brackets), and `n`
+the occurrence when the words repeat. `cookAnnotate()` inserts `<span class="amt">(q)</span>`
+after each one, and skips any annotation whose words are no longer in the text. ⛔ The
+step text is never edited for this (invariant 4). Where the card and the method do not
+give a step its share, `q` is **"no amount on card"** (never 0, never a guess). Those
+places are listed for a data pass in [`cook-card-amount-flags.md`](cook-card-amount-flags.md).
+**If you edit a step's text, check its `amts` still point at words that exist.**
+
+#### ⭐ Concurrent step timers (8 Dec 2026)
+
+`COOK.timers[i] = {acc, at, alerted}`: banked milliseconds plus the `Date.now()` the
+timer was (re)started, `null` while paused. Time is always computed from timestamps,
+never from interval ticks, so it survives the screen sleeping, a throttled tab and every
+re-render. Any number run at once, and navigation touches none of them (before 8 Dec,
+leaving a step paused its timer).
+- **Tray** (`cookTray()`): every running or alerting timer, from any phase, as time left
+  to the start of the recipe's window (`min`, else `max`; no window = counts up). Tap to
+  go to that step.
+- **Alert** (`cookTick()`, every second while anything runs, and on `visibilitychange`):
+  three beeps (WebAudio, unlocked by the first Start tap), a vibration, and a banner naming
+  the step. A timer that ends while the phone sleeps alerts the moment it wakes. JS cannot
+  sound while the screen is locked.
+- **Persistence**: `clousto.cook.v1` in localStorage, saved on every change. Reopening the
+  same card resumes it, and the page reopens cook mode by itself on load if a timer was
+  running (up to 12 h). Close (with a confirm while timers run) or a successful save
+  clears it.
+- `saveCook()` sends each step's own timed seconds. Overlaps are included, so they can add
+  up to more than the wall-clock `elapsed_min`.
+
 **30 of 38 recipes have a `cook` card** (`cook-cards/*.json`, mirrored into `recipes.cook`)
 — ⭐ **every recipe that has a `method` now has one**, 294 steps in total. The 8 without
 are the 8 whose Notion pages are blank: there is nothing to restructure, and writing one
