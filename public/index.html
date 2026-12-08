@@ -51,6 +51,23 @@
 .cook .cfoot .nav:disabled{opacity:.45}
 .cook .prog{font-family:"IBM Plex Mono",monospace;font-size:12px;color:var(--ink-3);
   flex:none;min-width:52px;text-align:center}
+/* Per-step amounts, right after each ingredient mention. */
+.cook .amt{font-family:"IBM Plex Mono",monospace;font-weight:600;font-size:.92em;color:var(--accent-ink)}
+/* Every running timer, visible from any step. */
+.cook .ctray{display:flex;gap:6px;overflow-x:auto;padding:8px 12px;border-bottom:1px solid var(--line);
+  background:var(--sunk);flex:none;scrollbar-width:none}
+.cook .ctray::-webkit-scrollbar{display:none}
+.cook .tchip{appearance:none;flex:0 0 auto;border:1px solid var(--line-2);background:var(--surface);color:var(--ink);
+  border-radius:999px;padding:7px 12px;font:inherit;font-size:13px;cursor:pointer;white-space:nowrap;
+  display:flex;gap:6px;align-items:baseline;max-width:80vw}
+.cook .tchip .tleft{font-family:"IBM Plex Mono",monospace;font-weight:600;color:var(--accent-ink);flex:none}
+.cook .tchip .tlab{color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;min-width:0}
+.cook .tchip.due{background:var(--warn-soft);border-color:var(--warn)}
+.cook .tchip.due .tleft{color:var(--warn)}
+.cook .tchip.paused{opacity:.6}
+.cook .calert{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--warn-soft);
+  border:2px solid var(--warn);border-radius:10px;padding:12px;margin:0 0 16px;font-size:15.5px;line-height:1.4}
+.cook .calert span{flex:1 1 100%}
 .bootbar{position:sticky;top:0;z-index:60;padding:11px 14px;font-size:14px;
   background:var(--accent-soft);color:var(--accent-ink);border-bottom:1px solid var(--line)}
 .bootbar.bad{background:var(--stop-soft);color:var(--stop)}
@@ -422,9 +439,158 @@ let syncPending = 0, syncStatus = "idle", syncErr = "", flushing = false;   /* s
 var COOK = null;
 
 function cookFmt(s){
+  s = Math.max(0, Math.round(s));
   var m = Math.floor(s/60), r = s%60;
   return m + ":" + (r<10?"0":"") + r;
 }
+
+/* ⭐ PER-STEP AMOUNTS. Karl, 8 Dec 2026: he does not measure up front — the pot
+   or jar sits beside him and he measures at the step that uses it. So every
+   mention of an ingredient in a step (and in a prep line) carries that step's
+   amount in brackets: "the cumin (2 tsp)".
+
+   The amounts are DATA on the card, written once per card: `steps[i].amts` and
+   `prepAmts[i]`, each a list of {at, q, n?} — `at` is the exact words in the
+   text, `q` the amount for that step, `n` which occurrence. They cannot be
+   derived from the text at render time: steps say "all the spices", "a third of
+   the mince", "the other half". ⛔ The text itself is never edited — it is
+   `method` restructured, and `method` is verbatim (invariant 4). An annotation
+   whose words are no longer in the text is skipped, never forced in. */
+function cookAnnotate(text, amts){
+  if(!amts || !amts.length) return text;
+  var ins = [];
+  amts.forEach(function(a){
+    if(!a || !a.at || !a.q) return;
+    var n = a.n || 1, pos = -1;
+    for(var k = 0; k < n; k++){ pos = text.indexOf(a.at, pos + 1); if(pos < 0) return; }
+    ins.push({at: pos + a.at.length, html: ' <span class="amt">(' + esc(a.q) + ')</span>'});
+  });
+  ins.sort(function(x, y){ return y.at - x.at; });
+  ins.forEach(function(i){ text = text.slice(0, i.at) + i.html + text.slice(i.at); });
+  return text;
+}
+
+/* ⭐ CONCURRENT STEP TIMERS. Karl, 8 Dec 2026: pasta boiling on step 3 while he
+   works on step 4. Until then a timer paused the moment he left its step, so he
+   could not work in parallel, could not tell how long step 3 had run when he
+   came back, and every logged step time came out short.
+
+   Now: COOK.timers[i] = {acc, at, alerted} — `acc` the milliseconds banked by
+   earlier runs, `at` the Date.now() it was (re)started, null while paused. Time
+   is always NOW minus a start stamp, never a count of interval ticks, so a
+   sleeping screen, a throttled background tab or a re-render loses nothing.
+   Any number run at once; moving between steps touches none of them. The state
+   is saved on every change, so a reload or a closed tab comes back running. */
+var COOK_KEY = "clousto.cook.v1";
+var COOK_MAX_AGE = 12 * 3600 * 1000;
+var cookAudio = null;
+
+function tMs(i){
+  var t = COOK && COOK.timers[i];
+  if(!t) return 0;
+  return t.acc + (t.at !== null ? Date.now() - t.at : 0);
+}
+function tSecs(i){ return Math.floor(tMs(i) / 1000); }
+function tRunning(i){ var t = COOK && COOK.timers[i]; return !!(t && t.at !== null); }
+function anyRunning(){ return COOK && Object.keys(COOK.timers).some(function(k){ return COOK.timers[k].at !== null; }); }
+
+/* A step's timer is DONE at the start of the recipe's window — the moment to
+   check — or at its end if the card gives only one number. No window, no
+   alarm: it simply counts up. */
+function tTarget(i){
+  var s = COOK.data.cook.steps[i];
+  if(!s) return 0;
+  return (s.min || s.max || 0) * 60;
+}
+
+function cookSave(){
+  if(!COOK) return;
+  try{
+    localStorage.setItem(COOK_KEY, JSON.stringify({
+      id: COOK.data.id, idx: COOK.idx, startedAt: COOK.startedAt,
+      timers: COOK.timers, savedAt: Date.now()
+    }));
+  }catch(e){}
+}
+function cookSaved(){
+  try{
+    var s = JSON.parse(localStorage.getItem(COOK_KEY));
+    if(s && s.id && Date.now() - (s.savedAt || 0) < COOK_MAX_AGE) return s;
+  }catch(e){}
+  return null;
+}
+function cookForget(){ try{ localStorage.removeItem(COOK_KEY); }catch(e){} }
+
+/* Sound has to be unlocked by a tap on iOS, so the context is made on the first
+   Start press and reused. */
+function cookUnlockAudio(){
+  try{
+    if(!cookAudio){ var A = window.AudioContext || window.webkitAudioContext; if(A) cookAudio = new A(); }
+    if(cookAudio && cookAudio.state === "suspended") cookAudio.resume();
+  }catch(e){}
+}
+function cookBeep(){
+  try{
+    if(!cookAudio) return;
+    var t0 = cookAudio.currentTime;
+    [0, 0.35, 0.7].forEach(function(d){
+      var o = cookAudio.createOscillator(), g = cookAudio.createGain();
+      o.type = "sine"; o.frequency.value = 880;
+      g.gain.setValueAtTime(0.0001, t0 + d);
+      g.gain.exponentialRampToValueAtTime(0.4, t0 + d + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + d + 0.28);
+      o.connect(g); g.connect(cookAudio.destination);
+      o.start(t0 + d); o.stop(t0 + d + 0.3);
+    });
+  }catch(e){}
+  try{ if(navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 300]); }catch(e){}
+}
+
+function ensureTicker(){
+  if(COOK && !COOK.tick && anyRunning()) COOK.tick = setInterval(cookTick, 1000);
+  if(COOK && COOK.tick && !anyRunning()){ clearInterval(COOK.tick); COOK.tick = null; }
+}
+
+/* Runs every second while anything is running, and again whenever the screen
+   wakes — a timer that finished while the phone slept alerts the moment it is
+   looked at. */
+function cookTick(){
+  if(!COOK) return;
+  var fired = false;
+  Object.keys(COOK.timers).forEach(function(k){
+    var i = Number(k), t = COOK.timers[k], target = tTarget(i);
+    if(t.at !== null && target && !t.alerted && tMs(i) >= target * 1000){
+      t.alerted = true; fired = true;
+      if(COOK.alerts.indexOf(i) < 0) COOK.alerts.push(i);
+    }
+  });
+  if(fired){ cookBeep(); cookSave(); }
+  renderCook();
+}
+
+function startTimer(i){
+  var t = COOK.timers[i] || (COOK.timers[i] = {acc: 0, at: null, alerted: false});
+  if(t.at === null) t.at = Date.now();
+  cookUnlockAudio(); cookSave(); ensureTicker(); renderCook();
+}
+function pauseTimer(i){
+  var t = COOK.timers[i];
+  if(t && t.at !== null){ t.acc += Date.now() - t.at; t.at = null; }
+  cookSave(); ensureTicker(); renderCook();
+}
+function resetTimer(i){
+  delete COOK.timers[i];
+  COOK.alerts = COOK.alerts.filter(function(a){ return a !== i; });
+  cookSave(); ensureTicker(); renderCook();
+}
+
+/* The first words of a step, plain text, to name it in the tray and the alert. */
+function stepLabel(i){
+  var s = COOK.data.cook.steps[i];
+  var t = String((s && s.text) || "").replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+  return t.length > 34 ? t.slice(0, 32) + "…" : t;
+}
+function stepPhaseIdx(i){ return 3 + i; }   /* ingredients, equipment, prep, then steps */
 
 /* Takes the LIBRARY ID. The week document carries abbreviated option labels and
    matching on those is the join libFind() exists to do carefully; by the time a
@@ -438,14 +604,17 @@ async function openCook(id){
     var res = await fetch("/api/recipe?id=" + encodeURIComponent(id), {cache:"no-store"});
     var j = await res.json();
     if(!res.ok) throw new Error(j && j.error ? j.error : ("HTTP " + res.status));
+    var saved = cookSaved();
+    var resume = saved && saved.id === j.id ? saved : null;
     COOK = {
-      data: j, idx: 0, startedAt: new Date().toISOString(),
-      stepTimes: {}, running: null, elapsed: 0, tick: null, wake: null
+      data: j, idx: resume ? resume.idx : 0,
+      startedAt: resume ? resume.startedAt : new Date().toISOString(),
+      timers: resume ? (resume.timers || {}) : {}, alerts: [], tick: null, wake: null
     };
     /* Wet hands, and a screen that sleeps mid-braise is the whole reason the
        hub promised this. Best effort — Safari has only supported it recently. */
     try{ if(navigator.wakeLock) COOK.wake = await navigator.wakeLock.request("screen"); }catch(e){}
-    renderCook();
+    cookSave(); ensureTicker(); cookTick();
   }catch(err){
     el.innerHTML = '<div class="chead"><span class="ctitle">Cook mode</span>' +
       '<button class="cx" data-cookclose="1">Close</button></div>' +
@@ -456,11 +625,11 @@ async function openCook(id){
 
 function closeCook(){
   if(COOK){
-    stopStepTimer();
     if(COOK.tick) clearInterval(COOK.tick);
     try{ if(COOK.wake) COOK.wake.release(); }catch(e){}
   }
   COOK = null;
+  cookForget();
   var el = document.getElementById("cook");
   el.hidden = true; el.innerHTML = "";
 }
@@ -473,31 +642,31 @@ function cookPhases(){
   return p;
 }
 
-function startStepTimer(){
-  if(COOK.running !== null) return;
-  COOK.running = Date.now();
-  COOK.tick = setInterval(renderCook, 1000);
-  renderCook();
-}
-function stopStepTimer(){
-  if(COOK && COOK.running !== null){
-    var ph = cookPhases()[COOK.idx];
-    if(ph && ph.kind === "step"){
-      var add = Math.round((Date.now() - COOK.running)/1000);
-      COOK.stepTimes[ph.i] = (COOK.stepTimes[ph.i] || 0) + add;
-    }
-    COOK.running = null;
-    if(COOK.tick){ clearInterval(COOK.tick); COOK.tick = null; }
-  }
+/* Every timer that is running or has gone off, visible from any phase. Tap one
+   to go to its step. */
+function cookTray(){
+  var ks = Object.keys(COOK.timers).map(Number).filter(function(i){
+    return tRunning(i) || COOK.alerts.indexOf(i) >= 0;
+  }).sort(function(a, b){ return a - b; });
+  if(!ks.length) return "";
+  return '<div class="ctray">' + ks.map(function(i){
+    var secs = tSecs(i), target = tTarget(i), left = target - secs;
+    var state = !target ? "up" : (left > 0 ? "" : " due");
+    var txt = !target ? cookFmt(secs)
+            : (left > 0 ? cookFmt(left) + " left" : "check · +" + cookFmt(-left));
+    return '<button class="tchip' + state + (tRunning(i) ? "" : " paused") + '" data-cookgo="' + i + '">' +
+      '<b>Step ' + (i+1) + '</b><span class="tleft">' + txt + '</span><span class="tlab">' + esc(stepLabel(i)) + '</span></button>';
+  }).join("") + '</div>';
 }
 
-function stepSeconds(i){
-  var base = COOK.stepTimes[i] || 0;
-  var ph = cookPhases()[COOK.idx];
-  if(COOK.running !== null && ph && ph.kind === "step" && ph.i === i){
-    base += Math.round((Date.now() - COOK.running)/1000);
-  }
-  return base;
+function cookAlertsHtml(){
+  if(!COOK.alerts.length) return "";
+  return COOK.alerts.map(function(i){
+    return '<div class="calert" role="alert"><span>⏰ <b>Step ' + (i+1) + ' timer done</b> — ' +
+      esc(stepLabel(i)) + '</span>' +
+      '<button class="tbtn" data-cookgo="' + i + '">Go to step ' + (i+1) + '</button>' +
+      '<button class="tbtn ghost" data-cookack="' + i + '">OK</button></div>';
+  }).join("");
 }
 
 function renderCook(){
@@ -506,6 +675,8 @@ function renderCook(){
   var d = COOK.data, c = d.cook, phases = cookPhases(), ph = phases[COOK.idx];
   var stepCount = c.steps.length;
   var body = "", phaseName = "", heading = "";
+  var prevBody = el.querySelector(".cbody"), keepScroll = prevBody ? prevBody.scrollTop : 0;
+  var prevIdx = el.dataset.idx;
 
   if(ph.kind === "ingredients"){
     phaseName = "1 of 4 · get it out";
@@ -532,16 +703,17 @@ function renderCook(){
   } else if(ph.kind === "prep"){
     phaseName = "3 of 4 · before the heat";
     heading = "Prep";
+    var pa = c.prepAmts || {};
     body = '<ul class="clist">' + c.prep.map(function(s,i){
-        return '<li><span class="qty">' + (i+1) + '</span><span>' + s + '</span></li>';
+        return '<li><span class="qty">' + (i+1) + '</span><span>' + cookAnnotate(s, pa[i]) + '</span></li>';
       }).join("") + '</ul>';
   } else if(ph.kind === "step"){
-    var s = ph.step, secs = stepSeconds(ph.i);
+    var s = ph.step, i = ph.i, secs = tSecs(i), on = tRunning(i);
     var lo = (s.min||0)*60, hi = (s.max||0)*60;
     var cls = hi && secs > hi ? " over" : (lo && secs >= lo ? " in" : "");
-    phaseName = "4 of 4 · step " + (ph.i+1) + " of " + stepCount;
-    heading = "Step " + (ph.i+1);
-    body = '<p class="big">' + s.text + '</p>' +
+    phaseName = "4 of 4 · step " + (i+1) + " of " + stepCount;
+    heading = "Step " + (i+1);
+    body = '<p class="big">' + cookAnnotate(s.text, s.amts) + '</p>' +
       '<div class="tim">' +
         '<span class="clock' + cls + '">' + cookFmt(secs) + '</span>' +
         (s.min ? '<span class="win">recipe says ' + s.min +
@@ -550,17 +722,22 @@ function renderCook(){
              (lo && secs >= lo ? ' · start checking' : '')) + '</span>' : '') +
       '</div>' +
       '<div class="tim">' +
-        '<button class="tbtn" data-timer="' + (COOK.running !== null ? "stop" : "start") + '">' +
-          (COOK.running !== null ? "Pause" : (secs ? "Resume" : "Start timer")) + '</button>' +
-        (secs ? '<button class="tbtn ghost" data-timer="reset">Reset</button>' : '') +
-      '</div>';
+        '<button class="tbtn" data-timer="' + (on ? "stop" : "start") + '" data-step="' + i + '">' +
+          (on ? "Pause" : (secs ? "Resume" : "Start timer")) + '</button>' +
+        (secs ? '<button class="tbtn ghost" data-timer="reset" data-step="' + i + '">Reset</button>' : '') +
+      '</div>' +
+      (on ? '<p class="why">This timer keeps running when you move on.</p>' : '');
   } else {
     phaseName = "done";
     heading = "Finished";
-    var total = Object.keys(COOK.stepTimes).reduce(function(a,k){ return a + COOK.stepTimes[k]; }, 0);
-    body = '<p class="big">Timed ' + Math.round(total/60) + ' min across ' +
-      Object.keys(COOK.stepTimes).length + ' of ' + stepCount + ' steps. ' +
+    var timed = Object.keys(COOK.timers).filter(function(k){ return tMs(Number(k)) > 0; });
+    var total = timed.reduce(function(a,k){ return a + tSecs(Number(k)); }, 0);
+    var wall = Math.round((Date.now() - Date.parse(COOK.startedAt)) / 60000);
+    body = '<p class="big">' + wall + ' min since you opened the card. ' +
+      'Timers ran on ' + timed.length + ' of ' + stepCount + ' steps (' + Math.round(total/60) +
+      ' min added up — more than the clock when steps overlap). ' +
       'The card estimated ' + (d.estMin || "?") + ' min elapsed.</p>' +
+      (anyRunning() ? '<p class="why">Timers still running are stopped when you save.</p>' : '') +
       '<p class="why">Saving the actuals lets the estimate get better. Nothing else is recorded.</p>' +
       '<div class="tim"><button class="tbtn" data-cooksave="1">Save what it took</button>' +
       '<button class="tbtn ghost" data-cookclose="1">Close without saving</button></div>';
@@ -571,22 +748,28 @@ function renderCook(){
       '<span class="ctitle">' + esc(d.name) + '</span>' +
       '<button class="cx" data-cookclose="1">Close</button>' +
     '</div>' +
-    '<div class="cbody"><p class="phase">' + phaseName + '</p><h2>' + esc(heading) + '</h2>' + body + '</div>' +
+    cookTray() +
+    '<div class="cbody">' + cookAlertsHtml() +
+      '<p class="phase">' + phaseName + '</p><h2>' + esc(heading) + '</h2>' + body + '</div>' +
     '<div class="cfoot">' +
       '<button class="nav ghost" data-cooknav="-1"' + (COOK.idx === 0 ? " disabled" : "") + '>Back</button>' +
       '<span class="prog">' + (COOK.idx+1) + '/' + phases.length + '</span>' +
       '<button class="nav" data-cooknav="1"' + (COOK.idx >= phases.length-1 ? " disabled" : "") + '>' +
         (ph.kind === "step" ? "Next step" : "Next") + '</button>' +
     '</div>';
+  /* A once-a-second redraw must not throw the reader back to the top. */
+  if(String(prevIdx) === String(COOK.idx)){ var nb = el.querySelector(".cbody"); if(nb) nb.scrollTop = keepScroll; }
+  el.dataset.idx = COOK.idx;
 }
 
 async function saveCook(){
   if(!COOK) return;
-  stopStepTimer();
   var d = COOK.data;
-  var steps = Object.keys(COOK.stepTimes).map(function(k){
-    return {step: Number(k)+1, seconds: COOK.stepTimes[k]};
-  });
+  /* Each step's own time, overlaps included — that is now a true duration
+     rather than only the stretch the step happened to be on screen. */
+  var steps = Object.keys(COOK.timers).map(Number).filter(function(i){ return tMs(i) > 0; })
+    .sort(function(a, b){ return a - b; })
+    .map(function(i){ return {step: i + 1, seconds: tSecs(i)}; });
   try{
     var res = await fetch("/api/cook", {
       method:"POST", headers:{"content-type":"application/json"},
@@ -602,38 +785,56 @@ async function saveCook(){
       alert(msg);
     } else {
       alert("Could not save the timings: " + ((j && j.error) || res.status));
+      return;
     }
   }catch(e){
-    alert("No network — the timings were not saved.");
+    alert("No network — the timings were not saved. Your timers are still here; try again with signal.");
+    return;
   }
   closeCook();
 }
 
 document.addEventListener("click", function(e){
   var t = e.target;
-  if(t.closest("[data-cookclose]")){ closeCook(); return; }
+  if(t.closest("[data-cookclose]")){
+    if(COOK && anyRunning() && !confirm("Timers are still running. Close cook mode and lose them?")) return;
+    closeCook(); return;
+  }
   if(t.closest("[data-cooksave]")){ saveCook(); return; }
+  var go = t.closest("[data-cookgo]");
+  if(go && COOK){
+    var gi = Number(go.dataset.cookgo);
+    COOK.alerts = COOK.alerts.filter(function(a){ return a !== gi; });
+    COOK.idx = stepPhaseIdx(gi); cookSave(); renderCook(); return;
+  }
+  var ack = t.closest("[data-cookack]");
+  if(ack && COOK){
+    var ai = Number(ack.dataset.cookack);
+    COOK.alerts = COOK.alerts.filter(function(a){ return a !== ai; });
+    renderCook(); return;
+  }
   var nav = t.closest("[data-cooknav]");
   if(nav && COOK){
-    stopStepTimer();
+    /* Moving between steps leaves every timer alone — that is the point. */
     COOK.idx = Math.max(0, Math.min(cookPhases().length-1, COOK.idx + Number(nav.dataset.cooknav)));
-    renderCook(); return;
+    cookSave(); renderCook(); return;
   }
   var tb = t.closest("[data-timer]");
   if(tb && COOK){
-    var a = tb.dataset.timer;
-    if(a === "start") startStepTimer();
-    else if(a === "stop") { stopStepTimer(); renderCook(); }
-    else if(a === "reset"){
-      stopStepTimer();
-      var ph = cookPhases()[COOK.idx];
-      if(ph.kind === "step") delete COOK.stepTimes[ph.i];
-      renderCook();
-    }
+    var a = tb.dataset.timer, si = Number(tb.dataset.step);
+    if(a === "start") startTimer(si);
+    else if(a === "stop") pauseTimer(si);
+    else if(a === "reset") resetTimer(si);
     return;
   }
   var oc = t.closest("[data-cook]");
   if(oc){ openCook(oc.dataset.cook); return; }
+});
+
+/* The screen woke, or the tab came back: catch up at once rather than waiting
+   for the next tick, so a timer that ended while the phone slept alerts now. */
+document.addEventListener("visibilitychange", function(){
+  if(!document.hidden && COOK){ ensureTicker(); cookTick(); }
 });
 
 /* ------------------------------------------------------------ sync (stage 2)
@@ -1762,6 +1963,12 @@ document.addEventListener("click", e => {
     loadStock();
     loadHomeLunch();
     flushEaters();
+    /* Cook mode comes back by itself if timers were running when the page went
+       away — a reload or a closed tab must not cost a boiling pan its clock. */
+    var savedCook = cookSaved();
+    if(savedCook && Object.keys(savedCook.timers || {}).some(function(k){ return savedCook.timers[k].at !== null; })){
+      openCook(savedCook.id);
+    }
 
     addEventListener("online", function(){ flush(); pullState(); loadLibrary(); loadPantry(); loadStock(); loadHomeLunch(); flushEaters(); });
     document.addEventListener("visibilitychange", function(){

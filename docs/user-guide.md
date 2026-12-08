@@ -139,6 +139,19 @@ Tap **Cook mode** on a card. It runs in four phases, in the order a kitchen need
 what to get out, what to get ready, what to do before the heat goes on, then the steps
 one at a time. Each step has its own timer.
 
+**Amounts at the step.** Every time a step names an ingredient, its amount for *that*
+step follows in brackets: *"then all the spices (3 tsp cumin, 3 tsp smoked paprika, …)"*,
+*"A third of the mince (250 g)"*. Where the recipe doesn't say how much goes in at that
+point, the bracket says **(no amount on card)** rather than guessing.
+
+**Timers run side by side.** Start a step's timer and move on: it keeps going. Start
+another on a later step and both run. A strip under the title shows every running timer
+and how long it has left; tap one to jump to its step. When one is done it beeps,
+vibrates and shows which step it belongs to, even if you are on a different step. If the
+phone went to sleep, it tells you the moment you wake it. Closing the page by accident
+doesn't lose them: open the app again and cook mode comes back with the timers still
+running.
+
 🔴 **At the start**, cook mode will ask up to **three** quick questions about things it
 has not had eyes on in a while — spices, rice, pasta. Rough answers are fine and are
 the point; "about half" is more useful than a guess at grams.
